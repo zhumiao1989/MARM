@@ -1,0 +1,288 @@
+---
+title: "MARM Report: Integrating Heterogeneous Annotated Data for Malignant Tumor Classification"
+author: "---"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: united
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 7,
+  dev = "png",
+  dpi = 300
+)
+```
+
+## 1. Load environment and data
+
+```{r load-data}
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(pROC)
+  library(ggplot2)
+  library(cowplot)
+  library(ggsci)
+  library(tableone)
+  library(showtext)
+})
+
+source(file.path("R", "marm_display_names.R"))
+
+showtext_auto()
+
+out_dir <- file.path("results", "report_outputs")
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+final_list_rdata <- file.path("data", "final_list.RData")
+results_rds <- file.path("results", "multimodal_all_methods.rds")
+
+stopifnot(file.exists(final_list_rdata))
+stopifnot(file.exists(results_rds))
+
+e <- new.env(parent = emptyenv())
+load(final_list_rdata, envir = e)
+final_list <- get("final_list", envir = e)
+data <- final_list$sample_info
+
+all_results <- readRDS(results_rds)
+```
+
+## 2. Baseline statistics
+
+```{r baseline-prep}
+data$Group_clean2 <- data$Group_clean
+data[data$Set == "train" & data$Group == "cnv", ]$Group_clean2 <- "Unknown"
+data[data$Set == "train" & data$Group == "health_ref", ]$Group_clean2 <- "Unknown"
+data[data$Set == "train" & data$Group == "Suspect", ]$Group_clean2 <- "Suspected Malignant"
+data[data$Set == "test" & data$Group == "tumor", ]$Group_clean2 <- "Malignant"
+data[data$Set == "test" & data$Group == "benign", ]$Group_clean2 <- "Non-Malignant"
+data[data$Set == "valid" & data$Group == "cnv", ]$Group_clean2 <- "Malignant"
+data[data$Set == "valid" & data$Group == "health_ref", ]$Group_clean2 <- "Non-Malignant"
+
+data <- data %>%
+  mutate(
+    age_clean = as.numeric(age_clean),
+    Micro_Shannon_species = as.numeric(Micro_Shannon_species),
+    Micro_species_count = as.numeric(Micro_species_count),
+    Bacteria_infection = ifelse(Bacteria_nums > 0, "Yes", "No"),
+    Virus_infection = ifelse(Virus_nums > 0, "Yes", "No"),
+    Fungus_infection = ifelse(Fungus_nums > 0, "Yes", "No"),
+    Parasite_infection = ifelse(Parasite_nums > 0, "Yes", "No"),
+    Pathogen_infection = ifelse(Pathogen_count > 0, "Yes", "No")
+  )
+
+dataset_info <- list(
+  SetA = list(data = data %>% filter(Set == "test"), name = "SetA (labeled)"),
+  SetB = list(data = data %>% filter(Set == "train"), name = "SetB (pseudo-label candidates)"),
+  SetC = list(data = data %>% filter(Set == "valid"), name = "SetC (validation)")
+)
+```
+
+```{r baseline-table}
+vars <- c(
+  "age_clean", "gender_clean",
+  "Micro_Shannon_species", "Micro_species_count",
+  "Bacteria_infection", "Virus_infection", "Fungus_infection",
+  "Parasite_infection", "Pathogen_infection"
+)
+
+for (k in names(dataset_info)) {
+  ds <- dataset_info[[k]]
+  if (nrow(ds$data) == 0) next
+  tab <- CreateTableOne(vars = vars, strata = "Group_clean2", data = ds$data, addOverall = FALSE)
+  tab_df <- print(tab, printToggle = FALSE, noSpaces = TRUE) %>% as.data.frame()
+  readr::write_csv(tibble::rownames_to_column(tab_df, var = "Variable"), file.path(out_dir, paste0(k, "_Table1.csv")))
+  cat("### ", ds$name, "\n\n")
+  knitr::kable(tab_df)
+  cat("\n\n")
+}
+```
+
+## 3. ROC curves (Iteration 1)
+
+### 3.1 CNV features
+
+```{r roc-cnv}
+roc_cnv_list <- list()
+for (method in c("rf", "xgb", "glm")) {
+  method_name <- get_display_method_name("CNV", method)
+
+  roc_A <- all_results[[1]][[method]]$roc_cnv_A
+  auc_A <- all_results[[1]][[method]]$cnv_A_auc
+  roc_cnv_list[[paste0(method, "_A")]] <- data.frame(
+    Specificity = roc_A$specificities,
+    Sensitivity = roc_A$sensitivities,
+    Group = paste0(method_name, " - SetA Only"),
+    Label = sprintf("%s (SetA Only) AUC=%.3f", method_name, auc_A)
+  )
+
+  roc_AB <- all_results[[1]][[method]]$roc_cnv_AB
+  auc_AB <- all_results[[1]][[method]]$cnv_AB_auc
+  roc_cnv_list[[paste0(method, "_AB")]] <- data.frame(
+    Specificity = roc_AB$specificities,
+    Sensitivity = roc_AB$sensitivities,
+    Group = paste0(method_name, " - SetA+SetB'"),
+    Label = sprintf("%s (SetA+SetB') AUC=%.3f", method_name, auc_AB)
+  )
+}
+roc_cnv_df <- do.call(rbind, roc_cnv_list)
+
+color_map <- c(
+  "MARM-CR - SetA Only" = "#E74C3C",
+  "MARM-CR - SetA+SetB'" = "#C0392B",
+  "MARM - SetA Only" = "#5DADE2",
+  "MARM - SetA+SetB'" = "#2874A6",
+  "MARM-CG - SetA Only" = "#58D68D",
+  "MARM-CG - SetA+SetB'" = "#229954"
+)
+
+p <- ggplot(roc_cnv_df, aes(x = 1 - Specificity, y = Sensitivity, color = Group)) +
+  geom_line(linewidth = 1, alpha = 0.9) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray40") +
+  theme_bw(base_size = 16) +
+  coord_fixed() +
+  labs(title = "ROC (CNV features) - Iteration 1", x = "FPR (1 - Specificity)", y = "TPR (Sensitivity)") +
+  scale_color_manual(values = color_map)
+
+print(p)
+ggsave(file.path(out_dir, "ROC_CNV_iter1.png"), p, width = 10, height = 7, dpi = 300)
+```
+
+### 3.2 Microbiome features
+
+```{r roc-micro}
+roc_micro_list <- list()
+for (method in c("rf", "xgb", "glm")) {
+  method_name <- get_display_method_name("Microbiome", method)
+
+  roc_A <- all_results[[1]][[method]]$roc_micro_A
+  auc_A <- all_results[[1]][[method]]$micro_A_auc
+  roc_micro_list[[paste0(method, "_A")]] <- data.frame(
+    Specificity = roc_A$specificities,
+    Sensitivity = roc_A$sensitivities,
+    Group = paste0(method_name, " - SetA Only"),
+    Label = sprintf("%s (SetA Only) AUC=%.3f", method_name, auc_A)
+  )
+
+  roc_AB <- all_results[[1]][[method]]$roc_micro_AB
+  auc_AB <- all_results[[1]][[method]]$micro_AB_auc
+  roc_micro_list[[paste0(method, "_AB")]] <- data.frame(
+    Specificity = roc_AB$specificities,
+    Sensitivity = roc_AB$sensitivities,
+    Group = paste0(method_name, " - SetA+SetB'"),
+    Label = sprintf("%s (SetA+SetB') AUC=%.3f", method_name, auc_AB)
+  )
+}
+roc_micro_df <- do.call(rbind, roc_micro_list)
+
+color_map <- c(
+  "Micro-MR - SetA Only" = "#E74C3C",
+  "Micro-MR - SetA+SetB'" = "#C0392B",
+  "Micro-MX - SetA Only" = "#5DADE2",
+  "Micro-MX - SetA+SetB'" = "#2874A6",
+  "Micro-MG - SetA Only" = "#58D68D",
+  "Micro-MG - SetA+SetB'" = "#229954"
+)
+
+p <- ggplot(roc_micro_df, aes(x = 1 - Specificity, y = Sensitivity, color = Group)) +
+  geom_line(linewidth = 1, alpha = 0.9) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray40") +
+  theme_bw(base_size = 16) +
+  coord_fixed() +
+  labs(title = "ROC (Microbiome features) - Iteration 1", x = "FPR (1 - Specificity)", y = "TPR (Sensitivity)") +
+  scale_color_manual(values = color_map)
+
+print(p)
+ggsave(file.path(out_dir, "ROC_Microbiome_iter1.png"), p, width = 10, height = 7, dpi = 300)
+```
+
+### 3.3 Combined features
+
+```{r roc-combined}
+roc_comb_list <- list()
+for (method in c("rf", "xgb", "glm")) {
+  method_name <- get_display_method_name("Combined", method)
+
+  roc_A <- all_results[[1]][[method]]$roc_comb_A
+  auc_A <- all_results[[1]][[method]]$combined_A_auc
+  roc_comb_list[[paste0(method, "_A")]] <- data.frame(
+    Specificity = roc_A$specificities,
+    Sensitivity = roc_A$sensitivities,
+    Group = paste0(method_name, " - SetA Only"),
+    Label = sprintf("%s (SetA Only) AUC=%.3f", method_name, auc_A)
+  )
+
+  roc_AB <- all_results[[1]][[method]]$roc_comb_AB
+  auc_AB <- all_results[[1]][[method]]$combined_AB_auc
+  roc_comb_list[[paste0(method, "_AB")]] <- data.frame(
+    Specificity = roc_AB$specificities,
+    Sensitivity = roc_AB$sensitivities,
+    Group = paste0(method_name, " - SetA+SetB'"),
+    Label = sprintf("%s (SetA+SetB') AUC=%.3f", method_name, auc_AB)
+  )
+}
+roc_comb_df <- do.call(rbind, roc_comb_list)
+
+color_map <- c(
+  "MC-XR - SetA Only" = "#E74C3C",
+  "MC-XR - SetA+SetB'" = "#C0392B",
+  "MC-XX - SetA Only" = "#5DADE2",
+  "MC-XX - SetA+SetB'" = "#2874A6",
+  "MC-XG - SetA Only" = "#58D68D",
+  "MC-XG - SetA+SetB'" = "#229954"
+)
+
+p <- ggplot(roc_comb_df, aes(x = 1 - Specificity, y = Sensitivity, color = Group)) +
+  geom_line(linewidth = 1, alpha = 0.9) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray40") +
+  theme_bw(base_size = 16) +
+  coord_fixed() +
+  labs(title = "ROC (Combined features) - Iteration 1", x = "FPR (1 - Specificity)", y = "TPR (Sensitivity)") +
+  scale_color_manual(values = color_map)
+
+print(p)
+ggsave(file.path(out_dir, "ROC_Combined_iter1.png"), p, width = 10, height = 7, dpi = 300)
+```
+
+## 4. Cross-validation results export
+
+```{r export-cv}
+results_list <- list()
+for (i in seq_along(all_results)) {
+  for (method in c("rf", "xgb", "glm")) {
+    res <- all_results[[i]][[method]]
+    results_list[[length(results_list) + 1]] <- data.frame(
+      iteration = i,
+      method_raw = method,
+      method = res$method,
+      cnv_method = get_display_method_name("CNV", method),
+      micro_method = get_display_method_name("Microbiome", method),
+      combined_method = get_display_method_name("Combined", method),
+      cnv_A_auc = res$cnv_A_auc, cnv_AB_auc = res$cnv_AB_auc,
+      micro_A_auc = res$micro_A_auc, micro_AB_auc = res$micro_AB_auc,
+      combined_A_auc = res$combined_A_auc, combined_AB_auc = res$combined_AB_auc,
+      cnv_A_sensitivity = res$cnv_A_sensitivity, cnv_AB_sensitivity = res$cnv_AB_sensitivity,
+      micro_A_sensitivity = res$micro_A_sensitivity, micro_AB_sensitivity = res$micro_AB_sensitivity,
+      combined_A_sensitivity = res$combined_A_sensitivity, combined_AB_sensitivity = res$combined_AB_sensitivity,
+      cnv_A_specificity = res$cnv_A_specificity, cnv_AB_specificity = res$cnv_AB_specificity,
+      micro_A_specificity = res$micro_A_specificity, micro_AB_specificity = res$micro_AB_specificity,
+      combined_A_specificity = res$combined_A_specificity, combined_AB_specificity = res$combined_AB_specificity,
+      cnv_A_accuracy = res$cnv_A_accuracy, cnv_AB_accuracy = res$cnv_AB_accuracy,
+      micro_A_accuracy = res$micro_A_accuracy, micro_AB_accuracy = res$micro_AB_accuracy,
+      combined_A_accuracy = res$combined_A_accuracy, combined_AB_accuracy = res$combined_AB_accuracy
+    )
+  }
+}
+results_df <- do.call(rbind, results_list)
+readr::write_csv(results_df, file.path(out_dir, "CrossValidation_All_Results.csv"))
+```
+

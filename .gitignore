@@ -1,0 +1,18 @@
+# R / RStudio
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+
+# renv
+renv/library/
+renv/python/
+
+# Project data & outputs (do not commit)
+data/
+results/
+
+# OS / misc
+.DS_Store
+Thumbs.db
+
